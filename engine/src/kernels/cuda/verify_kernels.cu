@@ -1636,8 +1636,49 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
 }
 
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA only (the match-any kernels need sm_70+).
+#if defined(STRATA_Q4_OPT)
+// __match_any_sync (sm_70+) has no HIP spelling.  The emulation broadcasts every lane's
+// value with width-32 __shfl_sync and sets bit j where lane j's value equals the caller's:
+// exactly the intrinsic's result for the full-warp mask every call site passes (the call
+// sites are warp-converged, as the intrinsic itself requires).  On gfx11 a logical warp of
+// these kernels is 32 consecutive lanes = one aligned half of a wave64, and ROCm width-32
+// shuffles stay inside that half (the property topk_256x8_warp below already relies on), so
+// no lane of the neighbouring half-wave can leak into the mask; __ballot_sync is NOT used
+// (on wave64 parts it returns a wavefront-wide 64-bit mask).  Inactive lanes carry pairwise
+// distinct negative sentinels (-2 - lane) at both call sites, so their groups are singletons,
+// exactly as under the intrinsic.
+__device__ __forceinline__ unsigned match_any_256x8(unsigned mask, int32_t value) {
+#if defined(__HIPCC__)
+    unsigned m = 0;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        if (__shfl_sync(mask, value, j, 32) == value) m |= (1u << j);
+    }
+    return m;
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    return __match_any_sync(mask, value);
+#else
+    return 0;   // sm_60/61: never called (supported() is false there; the kernels are stubs)
+#endif
+}
+
+// HIP's native __any_sync demands a 64-bit mask (static assert in amd_warp_sync_functions.h);
+// this TU does not include the strata_hip.h shim that macro-maps the spelling in other TUs.
+// __any() is exact at the three call sites below: each is warp-converged over one 32-lane
+// group, and the other half of the wave64 is either not part of the block (the 32-thread
+// launches) or has already returned (the m4 kernel's tk != 0 warps), so no foreign lane
+// can contribute to the ballot.
+__device__ __forceinline__ bool any_sync_256x8(int pred) {
+#if defined(__HIPCC__)
+    return __any(pred);
+#else
+    return __any_sync(0xffffffffu, pred);
+#endif
+}
+#endif
+
+#if defined(STRATA_Q4_OPT)
+// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA sm_70+ natively, HIP gfx1100 via match_any_256x8 above.
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* __restrict__ logits,
                                                     int32_t* __restrict__ ids,
                                                     float* __restrict__ weights) {
@@ -1694,7 +1735,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const int lane = threadIdx.x;
     const int32_t eid = topk_256x8_warp(logits, ids, weights);
     const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < 8 && slot < 0)) {
+    if (any_sync_256x8(lane < 8 && slot < 0)) {
         if (lane == 0) {
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
@@ -1723,7 +1764,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700 || defined(__HIPCC__)   // __match_any_sync (native CUDA, emulated HIP)
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
     const int32_t* __restrict__ res, const uint8_t* cache_base,
@@ -1740,7 +1781,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const int n = n_tok * 8;
     const int32_t eid = (lane < n) ? s_ids[lane] : (-2 - lane);
     const int32_t slot = (lane < n && eid >= 0 && eid < 256) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+    if (any_sync_256x8(lane < n && slot < 0)) {
         if (lane == 0) {
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
@@ -1756,7 +1797,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     int32_t* start2 = pl + ptr_off + 4 * capx;
 
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
-    const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+    const unsigned match = match_any_256x8(0xffffffffu, eid) & active;
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
@@ -1899,7 +1940,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700 || defined(__HIPCC__)   // __match_any_sync (native CUDA, emulated HIP)
 __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__ ids, int n, int k,
                                                                 const int32_t* __restrict__ res, int n_expert,
                                                                 const uint8_t* cache_base,
@@ -1910,7 +1951,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
     const int lane = threadIdx.x;
     const int32_t eid = (lane < n) ? ids[lane] : (-2 - lane);
     const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+    if (any_sync_256x8(lane < n && slot < 0)) {
         if (lane == 0) {
             if (skip != nullptr) *skip = 0;
             else {
@@ -1949,7 +1990,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
 
     // T == 2..4 (n <= 32): single-cycle Ampere __match_any_sync grouping, zero shared memory, zero barriers!
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
-    const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+    const unsigned match = match_any_256x8(0xffffffffu, eid) & active;
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
@@ -1993,7 +2034,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
                                                                 uint32_t*, uint32_t,
                                                                 volatile uint32_t*) {}
 #endif
-#endif   // STRATA_Q4_OPT && !__HIPCC__
+#endif   // STRATA_Q4_OPT
 
 template <int NT>
 __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
@@ -2239,7 +2280,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                                   blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT)
         if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
@@ -2260,13 +2301,21 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     }
     check("resident_plan");
 }
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT)
 bool route_and_plan_256x8_supported() {
     if (!strata::core::q4_opt_enabled()) return false;
+#if defined(__HIPCC__)
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+    return gfx_arch_is(prop.gcnArchName, "gfx1100");   // the measured part: the match-any emulation is written for its wave64
+#else
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-    return major >= 7;   // __match_any_sync: Volta and newer (Pascal and HIP keep the two-launch path)
+    return major >= 7;   // __match_any_sync: Volta and newer (Pascal keeps the two-launch path)
+#endif
 }
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
@@ -2284,10 +2333,6 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     }
     check("route_and_plan_256x8");
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: the fused kernels are CUDA-only
-bool route_and_plan_256x8_supported() { return false; }
-void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
-                          int32_t*, long long, void*, uint32_t*) {}
 #endif
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
@@ -2369,24 +2414,25 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
 namespace {
 constexpr unsigned kL2PfChunk = 16384;   // bytes one bulk prefetch covers
 // BW-5: one thread per 16 KiB chunk (strided); the hint is asynchronous, so the kernel itself ends in a few microseconds
-// while the L2 fills.  Nothing is read into registers and nothing is written.
+// while the L2 fills.  Nothing is written; on HIP the touch load lands in a register that is discarded.
 __global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks) {
-#if !defined(__HIPCC__)
     for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < total_chunks; c += gridDim.x * blockDim.x) {
         int r = 0;
         while (r + 1 < s.n && s.first_chunk[r + 1] <= c) ++r;
         const unsigned long long off = (unsigned long long) (c - s.first_chunk[r]) * kL2PfChunk;
         const unsigned long long len = (s.bytes[r] - off) < kL2PfChunk ? (s.bytes[r] - off) : kL2PfChunk;
         const unsigned long long a = s.ptr[r] + off;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__HIPCC__)
+        // gfx11 has no async prefetch instruction (s_prefetch_data is gfx12+; this toolchain has
+        // no amdgcn prefetch builtin): a discarded volatile touch per 128 B line issues the same
+        // L2 fill.  The loaded value is never used and nothing is written.
+        for (unsigned long long o = 0; o < len; o += 128) (void) *(const volatile unsigned char*) (a + o);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"((unsigned) len) : "memory");
 #else
         for (unsigned long long o = 0; o < len; o += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(a + o));
 #endif
     }
-#else
-    (void) s; (void) total_chunks;
-#endif
 }
 }  // namespace
 
