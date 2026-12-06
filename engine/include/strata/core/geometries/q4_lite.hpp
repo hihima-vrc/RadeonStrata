@@ -22,6 +22,11 @@ inline constexpr ModelGeometry kCompiledGeometry = [] {
     // Qwen4-35B-A3B ships its single MTP layer inside the model file as blk.40 (nextn_predict_layers=1).
     // The trunk is 40 layers; the MTP block is loaded separately.
     g.n_mtp_layers = 1;
+    // Qwen4-35B-A3B is trained over the full 1M positions its file declares (qwen4exp.context_length =
+    // 1048576 at rope.freq_base 1e7, with no rope.scaling keys): the rope resolution takes this as the
+    // trained context, so a --max-context up to 1M warns about nothing, and a yarn run (if one is ever
+    // asked for) scales from 1M rather than from the generic 256K default.
+    g.trained_ctx = 1048576;
     return g;
 }();
 

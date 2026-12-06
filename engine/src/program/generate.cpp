@@ -5962,6 +5962,11 @@ int main(int argc, char** argv) {
         else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
         if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
         else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
+        // The compiled shape's declared trained context (q4_lite: Qwen4's native 1M, geometries/q4_lite.hpp),
+        // for a model whose file carries no rope.scaling keys: it outranks only the struct's generic 256K
+        // default, never an explicit flag or the file's own rope keys. Other shapes declare none (0).
+        else if (strata::core::kCompiledGeometry.trained_ctx >= 1)
+            rope_cfg.orig_ctx = (double) strata::core::kCompiledGeometry.trained_ctx;
         rope_cfg.freq_scale_in = o.rope_freq_scale;
         rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor
                                                      : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
