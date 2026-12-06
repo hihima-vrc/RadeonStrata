@@ -8991,7 +8991,7 @@ private:
             if (!use_r9700_chunk_attn && !use_r9700_gqa4_dec && !use_halo_fused_attn) {
                 const size_t rb_need = static_cast<size_t>(B) * c_.n_head * c_.rel_extent * sizeof(float);
                 if (sc_rel_bias_.bytes < rb_need) {
-                    if (r9700_ || halo_) invalidate_graph();
+                    invalidate_graph();
                     free_gpu_buffer(sc_rel_bias_);
                     if (!hip_ok(alloc_gpu_buffer(sc_rel_bias_, rb_need, mem_info_.is_uma), "rel_bias grow", err)) return false;
                     rbias = reinterpret_cast<float*>(sc_rel_bias_.dev_ptr);
@@ -11418,7 +11418,7 @@ private:
                                                 r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && !batch.sampled_rows);
                 const size_t lbytes = static_cast<size_t>(n_want) * V * sizeof(float);
                 if (!use_r9700_q4_head && sc_logits_.bytes < lbytes) {
-                    if (r9700_ || halo_) invalidate_graph();
+                    invalidate_graph();
                     free_gpu_buffer(sc_logits_);
                     hipError_t le = alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma);
                     if (le != hipSuccess && r9700_) {
