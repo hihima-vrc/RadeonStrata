@@ -264,6 +264,11 @@ struct VisitKvPool {
     bool pt_dirty = true;
 
     GpuBuffer d_pt;
+    // Pinned staging for sync_pt: pageable hipMemcpyAsync bursts corrupt the first 64 B of a
+    // destination on gfx1100/ROCm (stale float data lands in d_pt[0..15]); see sync_pt.
+    void* pt_stage = nullptr;
+    hipEvent_t pt_stage_ev = nullptr;
+    bool pt_stage_busy = false;
     GpuBuffer k_pool;
     GpuBuffer v_pool;
     GpuBuffer k_scales;
@@ -293,6 +298,9 @@ struct VisitKvPool {
     }
 
     void release() {
+        if (pt_stage) { (void)hipHostFree(pt_stage); pt_stage = nullptr; }
+        if (pt_stage_ev) { (void)hipEventDestroy(pt_stage_ev); pt_stage_ev = nullptr; }
+        pt_stage_busy = false;
         free_gpu_buffer(d_pt);
         drop_pool_buffers();
         free_pages.clear();
@@ -328,7 +336,15 @@ struct VisitKvPool {
                 r_k.release(); r_v.release(); r_ks.release(); r_vs.release();
             }
         }
-        return hip_ok(alloc_gpu_buffer(d_pt, h_pt.size() * sizeof(int32_t), is_uma), "kv d_pt alloc", err);
+        if (!hip_ok(alloc_gpu_buffer(d_pt, h_pt.size() * sizeof(int32_t), is_uma), "kv d_pt alloc", err)) return false;
+        if (hipHostMalloc(&pt_stage, h_pt.size() * sizeof(int32_t), hipHostMallocDefault) != hipSuccess) {
+            (void)hipGetLastError();
+            pt_stage = nullptr;   // sync_pt falls back to the pageable copy
+        } else if (hipEventCreateWithFlags(&pt_stage_ev, hipEventDisableTiming) != hipSuccess) {
+            (void)hipGetLastError();
+            pt_stage_ev = nullptr;
+        }
+        return true;
     }
 
     // Maps chunks so that `pages` pages fit in every range; false when the chunks are not there (what was mapped stays mapped).
@@ -586,8 +602,20 @@ struct VisitKvPool {
     bool sync_pt(hipStream_t st, std::string& err) {
         if (!pt_dirty) return true;
         pt_dirty = false;
-        return hip_ok(hipMemcpyAsync(d_pt.dev_ptr, h_pt.data(), h_pt.size() * sizeof(int32_t),
-                                     hipMemcpyHostToDevice, st),
+        const size_t bytes = h_pt.size() * sizeof(int32_t);
+        if (pt_stage) {
+            // Never overwrite the staging buffer while the previous copy may still read it.
+            if (pt_stage_busy && pt_stage_ev) (void)hipEventSynchronize(pt_stage_ev);
+            std::memcpy(pt_stage, h_pt.data(), bytes);
+            if (!hip_ok(hipMemcpyAsync(d_pt.dev_ptr, pt_stage, bytes, hipMemcpyHostToDevice, st),
+                        "kv sync d_pt", err)) return false;
+            if (pt_stage_ev) {
+                (void)hipEventRecord(pt_stage_ev, st);
+                pt_stage_busy = true;
+            }
+            return true;
+        }
+        return hip_ok(hipMemcpyAsync(d_pt.dev_ptr, h_pt.data(), bytes, hipMemcpyHostToDevice, st),
                       "kv sync d_pt", err);
     }
 
@@ -4236,10 +4264,10 @@ public:
                 h_img[m] = -1;
             }
             (void)hipMemcpyAsync(d_tree_meta_.dev_ptr, &h_tm, sizeof(TreeMetaDev), hipMemcpyHostToDevice, stream_);
-            (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, h_sids, 8 * 4, hipMemcpyHostToDevice, stream_);
-            (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos, 8 * 4, hipMemcpyHostToDevice, stream_);
-            (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, h_tok, 8 * 4, hipMemcpyHostToDevice, stream_);
-            (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, 8 * 4, hipMemcpyHostToDevice, stream_);
+            upload_desc(3, sc_slot_ids_.dev_ptr, h_sids, 8 * 4);
+            upload_desc(4, sc_pos_.dev_ptr, h_pos, 8 * 4);
+            upload_desc(5, sc_tok_ids_.dev_ptr, h_tok, 8 * 4);
+            upload_desc(6, sc_img_idx_.dev_ptr, h_img, 8 * 4);
             for (int M = 2; M <= 8; ++M) {
                 r9700_->tgraph_seen_gen[0][M] = kv_gen_sum;
                 r9700_->tgraph_seen_slot[0][M] = 0;
@@ -5240,10 +5268,10 @@ public:
         }
 
         (void)hipMemcpyAsync(d_tree_meta_.dev_ptr, &h_tmeta, sizeof(TreeMetaDev), hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, h_sids, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, t_tok, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, M * 4, hipMemcpyHostToDevice, stream_);
+        upload_desc(3, sc_slot_ids_.dev_ptr, h_sids, M * 4);
+        upload_desc(4, sc_pos_.dev_ptr, h_pos, M * 4);
+        upload_desc(5, sc_tok_ids_.dev_ptr, t_tok, M * 4);
+        upload_desc(6, sc_img_idx_.dev_ptr, h_img, M * 4);
 
         if (!forward_tree_verify(M, slot, kv_gen_sum, err)) return 0;
 
@@ -5850,10 +5878,10 @@ public:
 
         // ---- STAGE 3: Exact Batched Tree Verify (M tokens) + Zero-Logits-D2H On-GPU Argmax (1 HIP Graph!) ----
         (void)hipMemcpyAsync(d_tree_meta_.dev_ptr, &h_tmeta, sizeof(TreeMetaDev), hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, h_sids, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, t_tok, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, M * 4, hipMemcpyHostToDevice, stream_);
+        upload_desc(3, sc_slot_ids_.dev_ptr, h_sids, M * 4);
+        upload_desc(4, sc_pos_.dev_ptr, h_pos, M * 4);
+        upload_desc(5, sc_tok_ids_.dev_ptr, t_tok, M * 4);
+        upload_desc(6, sc_img_idx_.dev_ptr, h_img, M * 4);
 
         if (!forward_tree_verify(M, slot, kv_gen_sum, err)) return 0;
         if (dbg_hash_on_) dbg_hash_print("tree", M, h_pos, anchor_pos, t_dep, t_tok, t_par);
@@ -6192,11 +6220,11 @@ public:
             for (int j = 0; j < L; ++j) h_pos_all[i * L + j] = anchor_pos[i] + j;
             for (int j = 0; j < K; ++j) h_want_draft[i * K + j] = i * L + 1 + j;
         }
-        (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, anchor_toks, n_slots * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, slots, n_slots * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_grp_slot_.dev_ptr, anchor_pos, n_slots * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos_all.data(), B_tot * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, h_want_draft.data(), n_slots * K * 4, hipMemcpyHostToDevice, stream_);
+        upload_desc(5, sc_tok_ids_.dev_ptr, anchor_toks, n_slots * 4);
+        upload_desc(3, sc_slot_ids_.dev_ptr, slots, n_slots * 4);
+        upload_desc(0, sc_grp_slot_.dev_ptr, anchor_pos, n_slots * 4);
+        upload_desc(4, sc_pos_.dev_ptr, h_pos_all.data(), B_tot * 4);
+        upload_desc(7, sc_want_idx_.dev_ptr, h_want_draft.data(), n_slots * K * 4);
 
         float* cur = reinterpret_cast<float*>(sc_cur_.dev_ptr);
         float* h   = reinterpret_cast<float*>(sc_in0_.dev_ptr);
@@ -6600,10 +6628,10 @@ public:
         }
 
         (void)hipMemcpyAsync(d_tree_meta_.dev_ptr, &h_tmeta, sizeof(TreeMetaDev), hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, h_sids, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, t_tok, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, M * 4, hipMemcpyHostToDevice, stream_);
+        upload_desc(3, sc_slot_ids_.dev_ptr, h_sids, M * 4);
+        upload_desc(4, sc_pos_.dev_ptr, h_pos, M * 4);
+        upload_desc(5, sc_tok_ids_.dev_ptr, t_tok, M * 4);
+        upload_desc(6, sc_img_idx_.dev_ptr, h_img, M * 4);
         if (!forward_tree_verify(M, slot, kv_gen_sum, err, /*sampled_mode=*/true)) return 0;
 
         (void)hipMemcpyAsync(r9700_->d_st_tok.dev_ptr, t_tok, M * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
@@ -7666,6 +7694,39 @@ private:
     // A scratch allocation that fails leaves part of the buffers freed: scratch_B_ goes back to 0 (the next call allocates again, at whatever size it asks) and the
     // step reports scratch_oom_, so forward_batch / forward_batch_cand can cut the batch in smaller pieces and go on instead of ending the run (R9700 FAST at --parallel >= 16
     // reads long prompts in big chunks).
+    // Upload a small host descriptor through pinned staging (see desc_stage_ note).
+    void upload_desc(int idx, void* dst, const void* src, size_t bytes) {
+        if (bytes > desc_stage_cap_[idx]) {
+            if (desc_stage_busy_[idx] && desc_stage_ev_[idx]) (void)hipEventSynchronize(desc_stage_ev_[idx]);
+            desc_stage_busy_[idx] = false;
+            if (desc_stage_[idx]) (void)hipHostFree(desc_stage_[idx]);
+            desc_stage_[idx] = nullptr;
+            desc_stage_cap_[idx] = 0;
+            if (hipHostMalloc(&desc_stage_[idx], bytes, hipHostMallocDefault) != hipSuccess) {
+                (void)hipGetLastError();
+                desc_stage_[idx] = nullptr;
+            } else {
+                desc_stage_cap_[idx] = bytes;
+                if (!desc_stage_ev_[idx] &&
+                    hipEventCreateWithFlags(&desc_stage_ev_[idx], hipEventDisableTiming) != hipSuccess) {
+                    (void)hipGetLastError();
+                    desc_stage_ev_[idx] = nullptr;
+                }
+            }
+        }
+        if (desc_stage_[idx]) {
+            if (desc_stage_busy_[idx] && desc_stage_ev_[idx]) (void)hipEventSynchronize(desc_stage_ev_[idx]);
+            std::memcpy(desc_stage_[idx], src, bytes);
+            (void)hipMemcpyAsync(dst, desc_stage_[idx], bytes, hipMemcpyHostToDevice, stream_);
+            if (desc_stage_ev_[idx]) {
+                (void)hipEventRecord(desc_stage_ev_[idx], stream_);
+                desc_stage_busy_[idx] = true;
+            }
+        } else {
+            (void)hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream_);
+        }
+    }
+
     bool ensure_batch_scratch(int B, std::string& err) {
         const bool ok = ensure_batch_scratch_impl(B, err);
         if (!ok) {
@@ -7904,9 +7965,9 @@ private:
                 h_grp_off.push_back(static_cast<int32_t>(h_grp_tok.size()));
             }
             n_groups = static_cast<int>(h_grp_slot.size());
-            (void)hipMemcpyAsync(sc_grp_slot_.dev_ptr, h_grp_slot.data(), h_grp_slot.size() * 4, hipMemcpyHostToDevice, stream_);
-            (void)hipMemcpyAsync(sc_grp_off_.dev_ptr, h_grp_off.data(), h_grp_off.size() * 4, hipMemcpyHostToDevice, stream_);
-            (void)hipMemcpyAsync(sc_grp_tok_.dev_ptr, h_grp_tok.data(), h_grp_tok.size() * 4, hipMemcpyHostToDevice, stream_);
+            upload_desc(0, sc_grp_slot_.dev_ptr, h_grp_slot.data(), h_grp_slot.size() * 4);
+            upload_desc(1, sc_grp_off_.dev_ptr, h_grp_off.data(), h_grp_off.size() * 4);
+            upload_desc(2, sc_grp_tok_.dev_ptr, h_grp_tok.data(), h_grp_tok.size() * 4);
         }
 
         // Pre-ensure KV pages exist for all tokens in batch across all 40 SWA & 8 Global pools
@@ -7938,10 +7999,10 @@ private:
         for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return false;
 
         // Upload tiny batch descriptors
-        (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, batch.slot_ids.data(), B * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_pos_.dev_ptr, batch.pos.data(), B * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, batch.token_ids.data(), B * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, batch.img_embed_idx.data(), B * 4, hipMemcpyHostToDevice, stream_);
+        upload_desc(3, sc_slot_ids_.dev_ptr, batch.slot_ids.data(), B * 4);
+        upload_desc(4, sc_pos_.dev_ptr, batch.pos.data(), B * 4);
+        upload_desc(5, sc_tok_ids_.dev_ptr, batch.token_ids.data(), B * 4);
+        upload_desc(6, sc_img_idx_.dev_ptr, batch.img_embed_idx.data(), B * 4);
 
         // Record PLD token history ONLY when opt-in R9700 spec is enabled (ZERO work when OFF!)
         if (r9700_ && r9700_->cfg.spec_opt && !r9700_->bspec_rec_active) {
@@ -8281,7 +8342,7 @@ private:
             }
             std::vector<int32_t> want_seq(B);
             for (int b = 0; b < B; ++b) want_seq[b] = b;
-            (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_seq.data(), B * 4, hipMemcpyHostToDevice, stream_);
+            upload_desc(7, sc_want_idx_.dev_ptr, want_seq.data(), B * 4);
 
             hipGraphExec_t& g_exec = is_verify_graph ? graph_verify_exec_[B] : graph_exec_;
             const bool r9700_cand_ok = (!r9700_ || (r9700_->cand_in_graph == want_cand_graph && (!want_cand_graph || r9700_->cand_graph_q4 == r9700_q4_cand_graph)));
@@ -11433,7 +11494,7 @@ private:
                     const int32_t* w_dev = (n_want == 1 || n_want == B) ? nullptr : reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr);
                     const int b_src = (n_want == 1) ? 1 : B;
                     if (w_dev != nullptr) {
-                        (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_idx.data(), n_want * 4, hipMemcpyHostToDevice, stream_);
+                        upload_desc(7, sc_want_idx_.dev_ptr, want_idx.data(), n_want * 4);
                     }
                     const bool head_already_q8 = (fuse_out_q8 && w_dev == nullptr && h_src == h_norm && b_src == B);
                     if (cand_out != nullptr) {
@@ -11468,7 +11529,7 @@ private:
                                     "argmax D2H", err)) return false;
                     }
                 } else {
-                    (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_idx.data(), n_want * 4, hipMemcpyHostToDevice, stream_);
+                    upload_desc(7, sc_want_idx_.dev_ptr, want_idx.data(), n_want * 4);
                     const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
                     if (prof_on) (void)hipEventRecord(pev[9], stream_);
                     if (halo_ && halo_->cfg.c64_opt && !halo_->cfg.exact_mode && !exact_rows_ &&
@@ -11665,7 +11726,7 @@ private:
             }
             std::vector<int32_t> want_seq(B);
             for (int b = 0; b < B; ++b) want_seq[b] = b;
-            (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_seq.data(), B * 4, hipMemcpyHostToDevice, stream_);
+            upload_desc(7, sc_want_idx_.dev_ptr, want_seq.data(), B * 4);
         }
         hipGraphExec_t& g_exec = use_r9700_tgraph
             ? (sampled_mode ? r9700_->graph_tree16_sampled[B] : r9700_->graph_tree16_greedy[B])
@@ -13722,10 +13783,10 @@ private:
         h_sp.rng_seed = rng_seed;
         h_sp.rng_offset = rng_offset;
         (void)hipMemcpyAsync(d_tree_meta_.dev_ptr, &h_tmeta, sizeof(TreeMetaDev), hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, h_sids, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, t_tok, M * 4, hipMemcpyHostToDevice, stream_);
-        (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, M * 4, hipMemcpyHostToDevice, stream_);
+        upload_desc(3, sc_slot_ids_.dev_ptr, h_sids, M * 4);
+        upload_desc(4, sc_pos_.dev_ptr, h_pos, M * 4);
+        upload_desc(5, sc_tok_ids_.dev_ptr, t_tok, M * 4);
+        upload_desc(6, sc_img_idx_.dev_ptr, h_img, M * 4);
         (void)hipMemcpyAsync(halo_->d_draft_q.dev_ptr, t_cond_q, M * sizeof(float), hipMemcpyHostToDevice, stream_);
         (void)hipMemcpyAsync(halo_->d_cum_prior.dev_ptr, t_prob, M * sizeof(float), hipMemcpyHostToDevice, stream_);
         (void)hipMemcpyAsync(halo_->d_step_params.dev_ptr, &h_sp, sizeof(HaloStepParams), hipMemcpyHostToDevice, stream_);
@@ -15490,6 +15551,12 @@ private:
     int scratch_B_ = 0;
     int sc_moe_gu_cap_ = 0;
     GpuBuffer sc_slot_ids_, sc_pos_, sc_tok_ids_, sc_img_idx_, sc_want_idx_;
+    // Pinned staging for the small per-batch descriptor uploads (grp + slot/pos/tok/img):
+    // pageable hipMemcpyAsync bursts corrupt the first 64 B of a destination on gfx1100/ROCm.
+    void* desc_stage_[8] = {};
+    size_t desc_stage_cap_[8] = {};
+    hipEvent_t desc_stage_ev_[8] = {};
+    bool desc_stage_busy_[8] = {};
     GpuBuffer sc_grp_slot_, sc_grp_off_, sc_grp_tok_;
     GpuBuffer sc_x_bf16_, sc_qkvrg_out_;
     GpuBuffer sc_cur_, sc_res_, sc_in0_, sc_in1_, sc_in2_, sc_mx3_, sc_msgs_, sc_ctrl_tmp_, sc_ctrl_in_, sc_ctrl_gain_, sc_ctrl_forget_;
