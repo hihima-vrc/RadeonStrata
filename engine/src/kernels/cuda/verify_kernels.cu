@@ -2369,24 +2369,25 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
 namespace {
 constexpr unsigned kL2PfChunk = 16384;   // bytes one bulk prefetch covers
 // BW-5: one thread per 16 KiB chunk (strided); the hint is asynchronous, so the kernel itself ends in a few microseconds
-// while the L2 fills.  Nothing is read into registers and nothing is written.
+// while the L2 fills.  Nothing is written; on HIP the touch load lands in a register that is discarded.
 __global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks) {
-#if !defined(__HIPCC__)
     for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < total_chunks; c += gridDim.x * blockDim.x) {
         int r = 0;
         while (r + 1 < s.n && s.first_chunk[r + 1] <= c) ++r;
         const unsigned long long off = (unsigned long long) (c - s.first_chunk[r]) * kL2PfChunk;
         const unsigned long long len = (s.bytes[r] - off) < kL2PfChunk ? (s.bytes[r] - off) : kL2PfChunk;
         const unsigned long long a = s.ptr[r] + off;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__HIPCC__)
+        // gfx11 has no async prefetch instruction (s_prefetch_data is gfx12+; this toolchain has
+        // no amdgcn prefetch builtin): a discarded volatile touch per 128 B line issues the same
+        // L2 fill.  The loaded value is never used and nothing is written.
+        for (unsigned long long o = 0; o < len; o += 128) (void) *(const volatile unsigned char*) (a + o);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"((unsigned) len) : "memory");
 #else
         for (unsigned long long o = 0; o < len; o += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(a + o));
 #endif
     }
-#else
-    (void) s; (void) total_chunks;
-#endif
 }
 }  // namespace
 
